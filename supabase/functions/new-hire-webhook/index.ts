@@ -45,29 +45,28 @@ const autoSendForm = async (params: AutoSendParams) => {
   const expirationDate = new Date();
   expirationDate.setHours(expirationDate.getHours() + 72);
 
-  const { data: agent, error: agentError } = await supabase
-    .from("agents")
-    .insert({
-      first_name: firstName,
-      last_name: lastName,
-      email: email,
-      phone: phoneNumber,
-      form_type: formType,
-      agency: agency,
-      status: "pending",
-      expiration_date: expirationDate.toISOString(),
-      form_url: "temp",
-    })
-    .select()
-    .single();
+  // Reuses the person's unfinished agents row on resend (one row per person —
+  // duplicate rows break the GHL card → agent NPN link). See migration
+  // 20261201170000_issue_intake_agent.sql.
+  const { data: agentId, error: agentError } = await supabase.rpc("issue_intake_agent", {
+    p_first_name: firstName,
+    p_last_name: lastName,
+    p_email: email,
+    p_phone: phoneNumber,
+    p_form_type: formType,
+    p_agency: agency,
+    p_expiration_date: expirationDate.toISOString(),
+  });
 
   if (agentError) throw agentError;
+  const agent = { id: agentId as string };
 
-  // Write security code to barrier table (anon-unreadable)
-  await supabase.from("agent_security_codes").insert({
-    agent_id: agent.id,
-    security_code: securityCode,
-  });
+  // Write security code to barrier table (anon-unreadable). Upsert: a reused
+  // row already has a code from the earlier link — replace it.
+  const { error: codeError } = await supabase
+    .from("agent_security_codes")
+    .upsert({ agent_id: agent.id, security_code: securityCode }, { onConflict: "agent_id" });
+  if (codeError) throw codeError;
 
   const formUrl = `${baseUrl}${FORM_ROUTE_MAP[formType]}?id=${agent.id}`;
 

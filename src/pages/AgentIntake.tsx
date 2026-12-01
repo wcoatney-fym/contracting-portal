@@ -252,30 +252,28 @@ ${agencyNames[agency] || agencyNames['FYM']}`;
         'HIP Broker': 'hip-broker',
       };
 
+      // Reuses the person's unfinished agents row on resend (one row per
+      // person — duplicate rows break the GHL card → agent NPN link).
       // security_code lives in agent_security_codes barrier table, NOT in agents
-      const { data: agent, error } = await supabase
-        .from('agents')
-        .insert({
-          first_name: formData.firstName,
-          last_name: formData.lastName,
-          email: formData.email,
-          phone: formData.phone,
-          form_type: formTypeMap[formData.formType],
-          agency: formData.agency,
-          status: 'pending',
-          expiration_date: expirationDate.toISOString(),
-          form_url: 'temp',
-        })
-        .select()
-        .single();
+      const { data: agentId, error } = await supabase.rpc('issue_intake_agent', {
+        p_first_name: formData.firstName,
+        p_last_name: formData.lastName,
+        p_email: formData.email,
+        p_phone: formData.phone,
+        p_form_type: formTypeMap[formData.formType],
+        p_agency: formData.agency,
+        p_expiration_date: expirationDate.toISOString(),
+      });
 
       if (error) throw error;
+      const agent = { id: agentId as string };
 
-      // Write security code to barrier table (anon-unreadable)
-      await supabase.from('agent_security_codes').insert({
-        agent_id: agent.id,
-        security_code: securityCode,
-      });
+      // Write security code to barrier table (anon-unreadable). Upsert: a
+      // reused row already has a code from the earlier link — replace it.
+      const { error: codeError } = await supabase
+        .from('agent_security_codes')
+        .upsert({ agent_id: agent.id, security_code: securityCode }, { onConflict: 'agent_id' });
+      if (codeError) throw codeError;
 
       const formUrl = generateFormUrl(formData.formType, agent.id);
 
