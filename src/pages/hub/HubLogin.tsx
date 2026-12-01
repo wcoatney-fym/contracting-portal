@@ -93,7 +93,7 @@ export const HubLogin: React.FC = () => {
         .filter(Boolean)
         .join('-');
 
-      const { data: newToken } = await supabase
+      const { data: newToken, error: insertErr } = await supabase
         .from('agent_hub_tokens')
         .insert({
           agent_id: agentId,
@@ -107,6 +107,9 @@ export const HubLogin: React.FC = () => {
         // Log the login (first-time token creation)
         supabase.from('agent_hub_logins').insert({ agent_id: agentId, login_method: 'npn' }).then(() => {});
         navigate(`/hub/${newToken.token}`);
+      } else if (insertErr?.code === 'P0001') {
+        // DB guard: agent's pipeline card is DNF/Terminated (Hub access revoked).
+        setError('Your Agent Hub access is no longer active. Please contact Contracting@teamfym.com.');
       } else {
         setError('Something went wrong. Please try again or contact Contracting@teamfym.com.');
       }
