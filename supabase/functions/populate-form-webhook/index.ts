@@ -37,13 +37,14 @@ Deno.serve(async (req: Request) => {
         // field contact.fym_portal_agent_id (same mapping as the submission
         // webhook) so the card webhook links exactly (Charlie, 2026-11-13).
         portal_agent_id: data.portalAgentId || null,
-        // Referring agent (2026-12-03) — null fields when not a referral.
-        // Zapier maps these onto the Contracting contact's referral fields.
-        referring_agent_first_name: ref.first_name,
-        referring_agent_last_name: ref.last_name,
-        referring_agent_npn: ref.npn,
+        // Referring agent (2026-12-03) — keys present ONLY when filled, so a
+        // Zap mapping can never blank a referral already on the contact.
+        // new-hire-webhook also writes these to the Contracting contact itself.
+        ...(ref.first_name ? { referring_agent_first_name: ref.first_name } : {}),
+        ...(ref.last_name ? { referring_agent_last_name: ref.last_name } : {}),
+        ...(ref.npn ? { referring_agent_npn: ref.npn } : {}),
       },
-      referring_agent: ref,
+      ...(ref.first_name || ref.last_name || ref.npn ? { referring_agent: ref } : {}),
       form: {
         type: data.formType,
         url: data.generatedUrl,
