@@ -18,6 +18,11 @@ Deno.serve(async (req: Request) => {
 
   try {
     const data = await req.json();
+    const ref = {
+      first_name: data.referringAgent?.first_name ?? null,
+      last_name: data.referringAgent?.last_name ?? null,
+      npn: data.referringAgent?.npn ?? null,
+    };
 
     const webhookPayload = {
       event: 'form_populated',
@@ -31,8 +36,14 @@ Deno.serve(async (req: Request) => {
         // Portal agents.id — Zapier maps this onto the GHL contact custom
         // field contact.fym_portal_agent_id (same mapping as the submission
         // webhook) so the card webhook links exactly (Charlie, 2026-11-13).
-        portal_agent_id: data.portalAgentId || null
+        portal_agent_id: data.portalAgentId || null,
+        // Referring agent (2026-12-03) — null fields when not a referral.
+        // Zapier maps these onto the Contracting contact's referral fields.
+        referring_agent_first_name: ref.first_name,
+        referring_agent_last_name: ref.last_name,
+        referring_agent_npn: ref.npn,
       },
+      referring_agent: ref,
       form: {
         type: data.formType,
         url: data.generatedUrl,

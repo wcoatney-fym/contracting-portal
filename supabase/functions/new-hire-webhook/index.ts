@@ -17,6 +17,54 @@ const FORM_ROUTE_MAP: Record<string, string> = {
   'telesales': '/telesales',
 };
 
+interface ReferringAgent {
+  first_name: string | null;
+  last_name: string | null;
+  npn: string | null;
+}
+
+// Values the Zap's AI step emits when a field is empty — treat as blank.
+const BLANKS = new Set(["", "n/a", "na", "none", "null", "undefined", "unknown", "-", "--"]);
+const clean = (v: unknown): string | null => {
+  const s = String(v ?? "").trim();
+  return BLANKS.has(s.toLowerCase()) ? null : s;
+};
+
+/**
+ * Referring agent from the new-hire Zap (2026-12-03). Key names are matched
+ * loosely — case, spaces, underscores and dashes ignored — so
+ * referringAgentFirstName, referring_agent_first_name and
+ * "Referring Agent First Name" all land. A nested referring_agent /
+ * referringAgent object ({ first_name, last_name, npn }) also works.
+ */
+const extractReferringAgent = (raw: Record<string, unknown>): ReferringAgent => {
+  const norm = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const flat = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(raw)) {
+    if (v && typeof v === "object" && !Array.isArray(v) && /^referr/.test(norm(k))) {
+      for (const [ik, iv] of Object.entries(v as Record<string, unknown>)) flat.set("referringagent" + norm(ik), iv);
+    } else {
+      flat.set(norm(k), v);
+    }
+  }
+  const pick = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = clean(flat.get(k));
+      if (v) return v;
+    }
+    return null;
+  };
+  const npnRaw = pick("referringagentnpn", "referringnpn", "referrernpn");
+  const npnDigits = npnRaw ? npnRaw.replace(/\D/g, "") : "";
+  return {
+    first_name: pick("referringagentfirstname", "referringfirstname", "referrerfirstname"),
+    last_name: pick("referringagentlastname", "referringlastname", "referrerlastname"),
+    npn: npnDigits || null,
+  };
+};
+
+const hasReferral = (r: ReferringAgent) => !!(r.first_name || r.last_name || r.npn);
+
 const generateSecurityCode = (): string => {
   return Math.floor(100000 + Math.random() * 900000).toString();
 };
@@ -28,6 +76,7 @@ interface AutoSendParams {
   phoneNumber: string;
   formType: string;
   agency: string;
+  referringAgent: ReferringAgent;
   baseUrl: string;
   supabase: SupabaseClient;
   supabaseUrl: string;
@@ -37,7 +86,7 @@ interface AutoSendParams {
 const autoSendForm = async (params: AutoSendParams) => {
   const {
     firstName, lastName, email, phoneNumber,
-    formType, agency, baseUrl, supabase,
+    formType, agency, referringAgent, baseUrl, supabase,
     supabaseUrl, supabaseAnonKey,
   } = params;
 
@@ -70,10 +119,27 @@ const autoSendForm = async (params: AutoSendParams) => {
 
   const formUrl = `${baseUrl}${FORM_ROUTE_MAP[formType]}?id=${agent.id}`;
 
-  await supabase
+  // Referrer: written only when this push carries one, so a re-push without
+  // referral fields never wipes a referrer already on file. The row's stored
+  // referrer is what goes to the Contracting Zap either way.
+  const agentUpdate: Record<string, string> = { form_url: formUrl };
+  if (hasReferral(referringAgent)) {
+    if (referringAgent.first_name) agentUpdate.referring_agent_first_name = referringAgent.first_name;
+    if (referringAgent.last_name) agentUpdate.referring_agent_last_name = referringAgent.last_name;
+    if (referringAgent.npn) agentUpdate.referring_agent_npn = referringAgent.npn;
+  }
+  const { data: stored, error: updateError } = await supabase
     .from("agents")
-    .update({ form_url: formUrl })
-    .eq("id", agent.id);
+    .update(agentUpdate)
+    .eq("id", agent.id)
+    .select("referring_agent_first_name, referring_agent_last_name, referring_agent_npn")
+    .single();
+  if (updateError) throw updateError;
+  const referrer: ReferringAgent = {
+    first_name: stored?.referring_agent_first_name ?? null,
+    last_name: stored?.referring_agent_last_name ?? null,
+    npn: stored?.referring_agent_npn ?? null,
+  };
 
   await supabase.from("activity_log").insert({
     agent_id: agent.id,
@@ -90,6 +156,9 @@ const autoSendForm = async (params: AutoSendParams) => {
     phone: phoneNumber,
     formType,
     agency,
+    // Links the Contracting contact to this agents row (contact.fym_portal_agent_id).
+    portalAgentId: agent.id,
+    referringAgent: referrer,
     generatedUrl: formUrl,
     securityCode,
     expirationDate: expirationDate.toISOString(),
@@ -121,7 +190,7 @@ const autoSendForm = async (params: AutoSendParams) => {
 
   console.log(`[autoSendForm] Successfully triggered Zapier for ${firstName} ${lastName} — agent ${agent.id}`);
 
-  return { agentId: agent.id, formUrl };
+  return { agentId: agent.id, formUrl, referringAgent: referrer };
 };
 
 Deno.serve(async (req: Request) => {
@@ -152,6 +221,7 @@ Deno.serve(async (req: Request) => {
     const formType = (raw.formType || raw.form_type || '').toLowerCase().trim().replace(/\s+/g, '-');
     const agency = raw.agency || 'FYM';
     const appUrl = raw.appUrl || raw.app_url || '';
+    const referringAgent = extractReferringAgent(raw);
 
     if (!firstName || !lastName || !email || !phoneNumber) {
       return new Response(
@@ -179,7 +249,8 @@ Deno.serve(async (req: Request) => {
 
     await supabase.from("webhook_log").insert({
       function_name: "new-hire-webhook",
-      payload: { firstName, lastName, email, phoneNumber, formType, agency },
+      // received_keys: what the Zap actually sent, so a mis-named field shows here.
+      payload: { firstName, lastName, email, phoneNumber, formType, agency, referringAgent, received_keys: Object.keys(raw) },
       outcome: "received",
     });
 
@@ -191,7 +262,7 @@ Deno.serve(async (req: Request) => {
     if (directAutoSend) {
       const result = await autoSendForm({
         firstName, lastName, email, phoneNumber,
-        formType, agency, baseUrl, supabase,
+        formType, agency, referringAgent, baseUrl, supabase,
         supabaseUrl, supabaseAnonKey,
       });
 
@@ -201,6 +272,7 @@ Deno.serve(async (req: Request) => {
           message: "New hire processed and form sent automatically",
           agent_id: result.agentId,
           form_url: result.formUrl,
+          referring_agent: result.referringAgent,
           auto_sent: true,
         }),
         {
@@ -245,7 +317,7 @@ Deno.serve(async (req: Request) => {
     if (dbFormType && FORM_ROUTE_MAP[dbFormType]) {
       const result = await autoSendForm({
         firstName, lastName, email, phoneNumber,
-        formType: dbFormType, agency, baseUrl, supabase,
+        formType: dbFormType, agency, referringAgent, baseUrl, supabase,
         supabaseUrl, supabaseAnonKey,
       });
 
@@ -261,6 +333,7 @@ Deno.serve(async (req: Request) => {
           new_hire_id: data.id,
           agent_id: result.agentId,
           form_url: result.formUrl,
+          referring_agent: result.referringAgent,
           auto_sent: true,
           form_type_source: "database_default",
         }),
